@@ -12,7 +12,6 @@ import {
   NodeOperationError,
 } from "n8n-workflow";
 
-import { v4 as uuidv4 } from "uuid";
 
 // ─────────────────────────────────────────────────────────────
 // TYPES
@@ -554,7 +553,11 @@ export class GoogleCalendarPushTrigger implements INodeType {
         expiration: Date.now() + 30 * 24 * 60 * 60 * 1000,
         webhookUrl: this.getNodeWebhookUrl('default') as string,
       };
-      console.log(`[GCalPush] ✅ Reconstructed entry for: ${calName}`);
+
+      // ✅ Persist so subsequent pings reuse the same entry + syncToken
+      staticData.channels[incomingChannelId] = channelEntry;
+
+      console.log(`[GCalPush] ✅ Reconstructed and saved entry for: ${calName}`);
     }
 
     const { calendarId, calendarName } = channelEntry;
@@ -832,7 +835,8 @@ async function renewSingleChannel(
   }
 
   // Crea nuovo channel
-  const newId = uuidv4();
+  const workflowId = (this.getWorkflow().id as string) ?? '';
+  const newId = makeChannelId(workflowId, entry.calendarId);
   const expirationMs = Date.now() + 6 * 24 * 60 * 60 * 1000;
 
   const response = (await googleApiRequest.call(
