@@ -1,6 +1,6 @@
 {
   "name": "@ivanlaomarketing/n8n-nodes-google-calendar-push",
-  "version": "0.2.19",
+  "version": "0.2.21",
   "description": "Real-time Google Calendar Push Trigger for n8n — no polling, multi-calendar, instant webhook. By Ivan Lao · laoivan.com",
   "keywords": [
     "n8n-community-node-package",
