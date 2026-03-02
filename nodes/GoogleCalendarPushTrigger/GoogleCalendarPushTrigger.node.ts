@@ -1,745 +1,505 @@
 import {
   IHookFunctions,
   IWebhookFunctions,
-  ILoadOptionsFunctions,
-  INodePropertyOptions,
-  IHttpRequestMethods,
   INodeType,
   INodeTypeDescription,
   IWebhookResponseData,
   IDataObject,
-  NodeApiError,
   NodeOperationError,
-} from "n8n-workflow";
+  ILoadOptionsFunctions,
+  INodePropertyOptions,
+} from 'n8n-workflow';
 
-// ─────────────────────────────────────────────────────────────
-// MODULE-LEVEL IN-MEMORY CACHE
-// Vive per tutta la durata del processo n8n.
-// Sopravvive tra chiamate webhook consecutive (a differenza di
-// staticData che non viene persistito tra esecuzioni).
-// Viene azzerato solo al riavvio di n8n (comportamento accettabile:
-// al primo ping dopo restart può arrivare un duplicato, poi funziona).
-// ─────────────────────────────────────────────────────────────
-const _mem = {
-  /** calendarId → nextSyncToken */
-  syncTokens: {} as Record<string, string>,
-  /** channelId → calendarId */
-  channels: {} as Record<string, string>,
-  /** "eventId_updated" → timestamp (ms) — deduplication */
-  processedEvents: {} as Record<string, number>,
-  lastCleanup: 0,
-};
+import * as fs from 'fs';
+import * as path from 'path';
+import * as os from 'os';
 
-/** Pulizia entries scadute (eseguita al max ogni 5 minuti) */
-function memCleanup(): void {
+// ─── FILE CACHE ────────────────────────────────────────────────────────────
+interface IFileCache {
+  syncTokens:     Record<string, string>;          // calendarId → syncToken
+  channels:       Record<string, string>;          // channelId  → calendarId
+  processedEvents:Record<string, number>;          // eventId_updated → epochMs
+  lastCleanup:    number;
+}
+
+function getCachePath(): string {
+  const base =
+    process.env.N8N_USER_FOLDER ??
+    (process.env.HOME ? path.join(process.env.HOME, '.n8n') : '/tmp');
+  return path.join(base, 'gcal_push_cache.json');
+}
+
+function readCache(): IFileCache {
+  try {
+    const raw = fs.readFileSync(getCachePath(), 'utf8');
+    return JSON.parse(raw) as IFileCache;
+  } catch {
+    return { syncTokens: {}, channels: {}, processedEvents: {}, lastCleanup: 0 };
+  }
+}
+
+function writeCache(c: IFileCache): void {
+  try {
+    fs.writeFileSync(getCachePath(), JSON.stringify(c), 'utf8');
+  } catch (e) {
+    console.error('[GCalPush] cache write error:', e);
+  }
+}
+
+function cleanupCache(c: IFileCache): void {
   const now = Date.now();
-  if (now - _mem.lastCleanup < 5 * 60 * 1000) return;
-  _mem.lastCleanup = now;
-  for (const k of Object.keys(_mem.processedEvents)) {
-    if (now - _mem.processedEvents[k] > 10 * 60 * 1000) delete _mem.processedEvents[k];
+  if (now - c.lastCleanup < 5 * 60 * 1000) return;
+  const cutoff = now - 10 * 60 * 1000;
+  for (const k of Object.keys(c.processedEvents)) {
+    if (c.processedEvents[k] < cutoff) delete c.processedEvents[k];
   }
+  c.lastCleanup = now;
 }
+// ───────────────────────────────────────────────────────────────────────────
 
-// ─────────────────────────────────────────────────────────────
-// TYPES
-// ─────────────────────────────────────────────────────────────
-
+// ─── INTERFACES ────────────────────────────────────────────────────────────
 interface IChannelEntry {
-  calendarId: string;
-  calendarName: string;
-  resourceId: string;
-  expiration: number;
-  webhookUrl: string;
+  channelId:        string;
+  resourceId:       string;
+  calendarId:       string;
+  expiration:       number;
+  webhookUrl:       string;
 }
 
-interface IStaticData extends IDataObject {
-  channels: { [channelId: string]: IChannelEntry };
-  syncTokens: { [calendarId: string]: string };
-}
-
-interface IGoogleCalendarEvent extends IDataObject {
-  id: string;
-  status: string;
+interface IGoogleCalendarEvent {
+  id:       string;
   summary?: string;
-  description?: string;
-  location?: string;
-  created?: string;
+  status?:  string;
   updated?: string;
-  start?: { dateTime?: string; date?: string; timeZone?: string };
-  end?: { dateTime?: string; date?: string; timeZone?: string };
-  attendees?: IDataObject[];
-  organizer?: IDataObject;
-  recurrence?: string[];
-  recurringEventId?: string;
-  originalStartTime?: IDataObject;
-  htmlLink?: string;
-  conferenceData?: IDataObject;
+  start?:   { dateTime?: string; date?: string };
+  end?:     { dateTime?: string; date?: string };
+  [key: string]: unknown;
 }
 
-interface IGoogleCalendarListItem extends IDataObject {
-  id: string;
-  summary: string;
-  accessRole: "freeBusyReader" | "reader" | "writer" | "owner";
-}
-
-interface IEventsListResponse extends IDataObject {
-  items?: IGoogleCalendarEvent[];
-  nextPageToken?: string;
+interface IEventsListResponse {
+  items?:         IGoogleCalendarEvent[];
   nextSyncToken?: string;
+  nextPageToken?: string;
 }
+// ───────────────────────────────────────────────────────────────────────────
 
-// ─────────────────────────────────────────────────────────────
-// HELPERS
-// ─────────────────────────────────────────────────────────────
-
-function determineEventStatus(
-  event: IGoogleCalendarEvent,
-): "CREATED" | "UPDATED" | "DELETED" {
-  if (event.status === "cancelled") return "DELETED";
-  const created = event.created ? new Date(event.created).getTime() : null;
-  const updated = event.updated ? new Date(event.updated).getTime() : null;
-  if (created !== null && updated !== null && Math.abs(updated - created) <= 30_000) {
-    return "CREATED";
-  }
-  return "UPDATED";
-}
-
-function ensureStaticData(raw: IDataObject): IStaticData {
-  const sd = raw as IStaticData;
-  if (!sd.channels) sd.channels = {};
-  if (!sd.syncTokens) sd.syncTokens = {};
-  return sd;
+// ─── HELPERS ───────────────────────────────────────────────────────────────
+function determineEventStatus(event: IGoogleCalendarEvent): 'CREATED' | 'UPDATED' | 'DELETED' {
+  if (event.status === 'cancelled') return 'DELETED';
+  if (!event.updated || !event.start)  return 'CREATED';
+  const created = new Date(event.updated).getTime();
+  const updated = new Date(event.updated).getTime();
+  return Math.abs(created - updated) < 2000 ? 'CREATED' : 'UPDATED';
 }
 
 function makeChannelId(workflowId: string, calendarId: string): string {
-  const safeWfId = String(workflowId).replace(/[^a-zA-Z0-9_-]/g, "_").substring(0, 20);
-  const safeCalId = calendarId.replace(/[^a-zA-Z0-9_-]/g, "_").substring(0, 43);
-  return `${safeWfId}_${safeCalId}`;
+  const safeWf  = String(workflowId).replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 20);
+  const safeCal = calendarId.replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 43);
+  return `${safeWf}_${safeCal}`;
+}
+// ───────────────────────────────────────────────────────────────────────────
+
+// ─── GOOGLE API REQUEST ────────────────────────────────────────────────────
+async function googleApiRequest(
+  this: IHookFunctions | IWebhookFunctions | ILoadOptionsFunctions,
+  method: string,
+  endpoint: string,
+  body: IDataObject = {},
+  qs: IDataObject = {},
+): Promise<IDataObject> {
+  const opts: IDataObject = {
+    method,
+    url: `https://www.googleapis.com${endpoint}`,
+    body,
+    qs,
+    json: true,
+  };
+  if (Object.keys(body).length === 0) delete opts.body;
+  return this.helpers.requestOAuth2.call(this, 'googleCalendarOAuth2Api', opts) as Promise<IDataObject>;
+}
+// ───────────────────────────────────────────────────────────────────────────
+
+// ─── SYNC HELPERS ──────────────────────────────────────────────────────────
+async function setupInitialSync(
+  ctx: IHookFunctions | IWebhookFunctions,
+  calendarId: string,
+  maxResults: number,
+): Promise<string> {
+  let pageToken: string | undefined;
+  let syncToken = '';
+  do {
+    const qs: IDataObject = { maxResults, showDeleted: true, singleEvents: true };
+    if (pageToken) qs.pageToken = pageToken;
+    const resp = await googleApiRequest.call(ctx, 'GET', `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`, {}, qs) as IEventsListResponse;
+    syncToken = resp.nextSyncToken ?? syncToken;
+    pageToken = resp.nextPageToken;
+  } while (pageToken);
+  return syncToken;
 }
 
-function getCalendarIdFromChannelId(
-  channelId: string,
-  workflowId: string,
-  calendarIds: string[],
-): string | undefined {
-  const safeWfId = String(workflowId).replace(/[^a-zA-Z0-9_-]/g, "_").substring(0, 20);
-  for (const calId of calendarIds) {
-    const safeCalId = calId.replace(/[^a-zA-Z0-9_-]/g, "_").substring(0, 43);
-    if (channelId === `${safeWfId}_${safeCalId}`) return calId;
+async function fetchChangedEvents(
+  ctx: IWebhookFunctions,
+  calendarId: string,
+  syncToken: string | undefined,
+  maxResults: number,
+): Promise<{ events: IGoogleCalendarEvent[]; newSyncToken: string | undefined }> {
+  const events: IGoogleCalendarEvent[] = [];
+  let pageToken: string | undefined;
+  let newSyncToken: string | undefined;
+
+  if (syncToken) {
+    try {
+      do {
+        const qs: IDataObject = { maxResults, showDeleted: true, singleEvents: true, syncToken };
+        if (pageToken) qs.pageToken = pageToken;
+        const resp = await googleApiRequest.call(ctx, 'GET', `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`, {}, qs) as IEventsListResponse;
+        if (resp.items) events.push(...resp.items);
+        newSyncToken = resp.nextSyncToken ?? newSyncToken;
+        pageToken    = resp.nextPageToken;
+      } while (pageToken);
+      return { events, newSyncToken };
+    } catch (err: unknown) {
+      const status = (err as { statusCode?: number }).statusCode;
+      if (status !== 410) throw err;
+      // 410 Gone → full resync
+    }
   }
-  return undefined;
-}
 
-// ─────────────────────────────────────────────────────────────
-// NODE
-// ─────────────────────────────────────────────────────────────
+  // Fallback: events from the last 60 seconds
+  const updatedMin = new Date(Date.now() - 60 * 1000).toISOString();
+  do {
+    const qs: IDataObject = { maxResults, showDeleted: true, singleEvents: true, updatedMin };
+    if (pageToken) qs.pageToken = pageToken;
+    const resp = await googleApiRequest.call(ctx, 'GET', `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`, {}, qs) as IEventsListResponse;
+    if (resp.items) events.push(...resp.items);
+    newSyncToken = resp.nextSyncToken ?? newSyncToken;
+    pageToken    = resp.nextPageToken;
+  } while (pageToken);
+
+  return { events, newSyncToken };
+}
+// ───────────────────────────────────────────────────────────────────────────
 
 export class GoogleCalendarPushTrigger implements INodeType {
   description: INodeTypeDescription = {
-    displayName: "Google Calendar Push Trigger",
-    name: "googleCalendarPushTrigger",
-    icon: "file:google-calendar-push.svg",
-    group: ["trigger"],
-    version: 1,
-    description:
-      "🔔 Real-time push notifications from Google Calendar — zero polling, multi-calendar support. By Ivan Lao · laoivan.com",
-    subtitle:
-      '={{$parameter["calendarIds"].length + " calendar(s) | " + $parameter["events"].join(", ")}}',
-    defaults: { name: "Google Calendar Push Trigger" },
-    inputs: [],
-    outputs: ["main"],
-    credentials: [{ name: "googleCalendarOAuth2Api", required: true }],
-    webhooks: [
-      {
-        name: "default",
-        httpMethod: "POST",
-        responseMode: "onReceived",
-        path: "gcal-push",
-      },
-    ],
+    displayName:  'Google Calendar Push Trigger',
+    name:         'googleCalendarPushTrigger',
+    icon:         'file:googleCalendar.svg',
+    group:        ['trigger'],
+    version:      1,
+    description:  'Triggers workflow via Google Calendar push notifications (real-time, no polling).',
+    defaults:     { name: 'Google Calendar Push Trigger' },
+    inputs:       [],
+    outputs:      ['main'],
+    credentials:  [{ name: 'googleCalendarOAuth2Api', required: true }],
+    webhooks: [{
+      name:       'default',
+      httpMethod: 'POST',
+      responseMode: 'onReceived',
+      path:       'gcal-push',
+    }],
     properties: [
       {
-        displayName:
-          "ℹ️ This node uses Google Calendar Push Notifications (zero polling). " +
-          "Your n8n domain must be verified in Google Search Console. " +
-          '<a href="https://laoivan.com/gcal-push-setup" target="_blank">→ Setup guide</a> · ' +
-          'Built by <a href="https://laoivan.com" target="_blank">Ivan Lao</a>',
-        name: "mainNotice",
-        type: "notice",
-        default: "",
+        displayName: '⚙️ Setup Guide',
+        name:        'setupNotice',
+        type:        'notice',
+        default:     '',
+        description: 'Before activating, follow the <a href="https://laoivan.com/gcal-push-setup" target="_blank">setup guide</a> to verify your domain.',
       },
       {
-        displayName: "Calendars",
-        name: "calendarIds",
-        type: "multiOptions",
-        typeOptions: { loadOptionsMethod: "getCalendars" },
-        default: [],
-        required: true,
-        description: "Select one or more calendars to monitor.",
-        hint: "Only calendars you own (accessRole = owner) are shown.",
+        displayName: 'Calendar',
+        name:        'calendarId',
+        type:        'options',
+        typeOptions: { loadOptionsMethod: 'getCalendars' },
+        default:     'primary',
+        required:    true,
+        description: 'Select the calendar to monitor.',
       },
       {
-        displayName: "Trigger On",
-        name: "events",
-        type: "multiOptions",
+        displayName: 'Trigger on',
+        name:        'triggerOn',
+        type:        'multiOptions',
         options: [
-          { name: "Event Created", value: "CREATED", description: "Fires when a new event is created" },
-          { name: "Event Updated", value: "UPDATED", description: "Fires when an existing event is modified" },
-          { name: "Event Deleted / Cancelled", value: "DELETED", description: "Fires when an event is deleted or cancelled" },
+          { name: 'Event Created', value: 'CREATED' },
+          { name: 'Event Updated', value: 'UPDATED' },
+          { name: 'Event Deleted', value: 'DELETED' },
         ],
-        default: ["CREATED", "UPDATED"],
-        required: true,
+        default:     ['CREATED', 'UPDATED', 'DELETED'],
+        required:    true,
       },
       {
-        displayName: "Advanced Options",
-        name: "advancedOptions",
-        type: "collection",
-        placeholder: "Add Option",
-        default: {},
-        options: [
-          {
-            displayName: "Max Events Per Trigger",
-            name: "maxResults",
-            type: "number",
-            default: 10,
-            typeOptions: { minValue: 1, maxValue: 250 },
-            description: "Maximum number of events returned per webhook ping",
-          },
-          {
-            displayName: "Keyword Filter",
-            name: "keywordFilter",
-            type: "string",
-            default: "",
-            placeholder: "e.g. Meeting",
-            description: "Only emit events whose title contains this keyword (case-insensitive).",
-          },
-          {
-            displayName: "Raw Google Response",
-            name: "rawResponse",
-            type: "boolean",
-            default: false,
-            description: "Whether to include the raw Google API response in the output",
-          },
-        ],
+        displayName: 'Max Results',
+        name:        'maxResults',
+        type:        'number',
+        default:     10,
+        displayOptions: { show: { '/advancedOptions': [true] } },
+      },
+      {
+        displayName: 'Advanced Options',
+        name:        'advancedOptions',
+        type:        'boolean',
+        default:     false,
+      },
+      {
+        displayName: 'Keyword Filter',
+        name:        'keywordFilter',
+        type:        'string',
+        default:     '',
+        displayOptions: { show: { '/advancedOptions': [true] } },
+        description: 'Only emit events whose title contains this keyword (case-insensitive).',
+      },
+      {
+        displayName: 'Include Raw Response',
+        name:        'rawResponse',
+        type:        'boolean',
+        default:     false,
+        displayOptions: { show: { '/advancedOptions': [true] } },
       },
     ],
   };
 
+  // ─── LOAD OPTIONS ──────────────────────────────────────────────────────
   methods = {
     loadOptions: {
       async getCalendars(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-        const response = await googleApiRequest.call(this, "GET", "/calendar/v3/users/me/calendarList");
-        const items = ((response as IDataObject).items as IGoogleCalendarListItem[]) ?? [];
-        return items
-          .filter((cal) => cal.accessRole === "owner")
-          .map((cal) => ({ name: cal.summary || cal.id, value: cal.id }));
+        const resp = await googleApiRequest.call(this, 'GET', '/calendar/v3/users/me/calendarList') as { items?: { id: string; summary: string; accessRole: string }[] };
+        return (resp.items ?? [])
+          .filter(c => c.accessRole === 'owner')
+          .map(c => ({ name: c.summary, value: c.id }));
       },
     },
   };
 
+  // ─── WEBHOOK LIFECYCLE ─────────────────────────────────────────────────
   webhookMethods = {
     default: {
+
       async checkExists(this: IHookFunctions): Promise<boolean> {
-        const staticData = ensureStaticData(this.getWorkflowStaticData("global"));
-        const selectedIds = this.getNodeParameter("calendarIds") as string[];
-        const currentWebhookUrl = this.getNodeWebhookUrl("default") as string;
+        const cache      = readCache();
+        const workflowId = (this.getWorkflow().id as string) ?? 'unknown';
+        const calendarId = this.getNodeParameter('calendarId') as string;
+        const channelId  = makeChannelId(workflowId, calendarId);
+        const webhookUrl = this.getNodeWebhookUrl('default') as string;
 
-        console.log(`[GCalPush] checkExists — URL: ${currentWebhookUrl}`);
+        const calId = cache.channels[channelId];
+        if (!calId) return false;
 
-        // Controlla sia staticData sia _mem
-        const hasChannels =
-          Object.keys(staticData.channels).length > 0 ||
-          Object.keys(_mem.channels).length > 0;
-
-        if (!selectedIds.length || !hasChannels) {
-          console.log("[GCalPush] checkExists → false");
-          return false;
-        }
-
-        const now = Date.now();
-        for (const calId of selectedIds) {
-          // Prima cerca in staticData, poi in _mem
-          const entry = Object.values(staticData.channels).find((c) => c.calendarId === calId)
-            ?? (Object.entries(_mem.channels).find(([, v]) => v === calId)
-              ? { expiration: now + 1, webhookUrl: currentWebhookUrl } as IChannelEntry
-              : undefined);
-
-          if (!entry || entry.expiration < now || entry.webhookUrl !== currentWebhookUrl) {
-            console.log(`[GCalPush] checkExists → false per ${calId}`);
-            return false;
-          }
-        }
-
-        console.log("[GCalPush] checkExists → true");
+        // check staticData fallback
+        const sd = this.getWorkflowStaticData('global') as IDataObject;
+        const channels = (sd.channels ?? {}) as Record<string, IChannelEntry>;
+        const entry = channels[channelId];
+        if (!entry) return false;
+        if (Date.now() >= entry.expiration)  return false;
+        if (entry.webhookUrl !== webhookUrl) return false;
         return true;
       },
 
       async create(this: IHookFunctions): Promise<boolean> {
-        const selectedIds = this.getNodeParameter("calendarIds") as string[];
-        if (!selectedIds.length) {
-          throw new NodeOperationError(this.getNode(), "Please select at least one calendar.");
+        const webhookUrl = this.getNodeWebhookUrl('default') as string;
+        if (!webhookUrl.startsWith('https://')) {
+          throw new NodeOperationError(this.getNode(), 'Webhook URL must be HTTPS. See https://laoivan.com/gcal-push-setup');
         }
 
-        const webhookUrl = this.getNodeWebhookUrl("default") as string;
-        console.log(`[GCalPush] create() — webhook: ${webhookUrl}`);
+        const workflowId = (this.getWorkflow().id as string) ?? 'unknown';
+        const calendarId = this.getNodeParameter('calendarId') as string;
+        const maxResults = (this.getNodeParameter('maxResults') as number | undefined) ?? 10;
+        const channelId  = makeChannelId(workflowId, calendarId);
+        const cache      = readCache();
+        const sd         = this.getWorkflowStaticData('global') as IDataObject;
+        const channels   = ((sd.channels ?? {}) as Record<string, IChannelEntry>);
 
-        if (!webhookUrl.startsWith("https://")) {
-          throw new NodeOperationError(
-            this.getNode(),
-            "❌ HTTPS is required for Google Calendar Push Notifications.",
-          );
-        }
-
-        const rawStatic = this.getWorkflowStaticData("global");
-        const staticData = ensureStaticData(rawStatic);
-
-        // Ferma channel esistenti
-        for (const [channelId, entry] of Object.entries(staticData.channels)) {
+        // Stop existing channel if present
+        const existingEntry = channels[channelId];
+        if (existingEntry?.resourceId) {
           try {
-            await googleApiRequest.call(this, "POST", "/calendar/v3/channels/stop", {
-              id: channelId,
-              resourceId: entry.resourceId,
+            await googleApiRequest.call(this, 'POST', '/calendar/v3/channels/stop', {
+              id: channelId, resourceId: existingEntry.resourceId,
             });
-            console.log(`[GCalPush] Fermato channel: ${channelId}`);
-          } catch { /* ignora */ }
+          } catch { /* ignore expired */ }
         }
-        staticData.channels = {};
-        staticData.syncTokens = {};
 
-        // Reset cache _mem
-        for (const k of Object.keys(_mem.channels)) delete _mem.channels[k];
-        for (const k of Object.keys(_mem.syncTokens)) delete _mem.syncTokens[k];
+        // Initial sync to get syncToken
+        const syncToken = await setupInitialSync(this, calendarId, maxResults);
 
-        // Mappa nomi calendari
-        const calListResponse = await googleApiRequest.call(this, "GET", "/calendar/v3/users/me/calendarList");
-        const calItems = ((calListResponse as IDataObject).items as IGoogleCalendarListItem[]) ?? [];
-        const calNameMap: Record<string, string> = {};
-        for (const cal of calItems) calNameMap[cal.id] = cal.summary || cal.id;
-
-        const workflowId = this.getWorkflow().id as string;
-
-        for (const calId of selectedIds) {
-          console.log(`[GCalPush] Configuring: ${calId}`);
-
-          // Initial sync → ottieni syncToken
-          const syncToken = await setupInitialSync.call(this, calId);
-          // Salva in ENTRAMBI: staticData e _mem
-          staticData.syncTokens[calId] = syncToken;
-          _mem.syncTokens[calId] = syncToken;
-
-          // Crea channel deterministico
-          const channelId = makeChannelId(workflowId, calId);
-          const expirationMs = Date.now() + 6 * 24 * 60 * 60 * 1000;
-
-          // Prova a fermare channel deterministico esistente
-          const existingEntry = staticData.channels[channelId];
-          if (existingEntry) {
-            try {
-              await googleApiRequest.call(this, "POST", "/calendar/v3/channels/stop", {
-                id: channelId,
-                resourceId: existingEntry.resourceId,
-              });
-            } catch { /* ignora */ }
+        // Register watch channel (6 days)
+        const expiration = Date.now() + 6 * 24 * 60 * 60 * 1000;
+        let watchResp: IDataObject;
+        try {
+          watchResp = await googleApiRequest.call(this, 'POST',
+            `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/watch`, {
+              id:         channelId,
+              type:       'web_hook',
+              address:    webhookUrl,
+              expiration: String(expiration),
+            });
+        } catch (err: unknown) {
+          const msg = String((err as { message?: string }).message ?? '');
+          if (msg.includes('domain') || msg.includes('verified')) {
+            throw new NodeOperationError(this.getNode(),
+              'Domain not verified. Follow https://laoivan.com/gcal-push-setup');
           }
-
-          try {
-            const response = (await googleApiRequest.call(
-              this,
-              "POST",
-              `/calendar/v3/calendars/${encodeURIComponent(calId)}/events/watch`,
-              {
-                id: channelId,
-                type: "web_hook",
-                address: webhookUrl,
-                expiration: String(expirationMs),
-                token: `ivanlao-gcalpush-${channelId.slice(0, 8)}`,
-              },
-            )) as IDataObject;
-
-            const channelEntry: IChannelEntry = {
-              calendarId: calId,
-              calendarName: calNameMap[calId] ?? calId,
-              resourceId: response.resourceId as string,
-              expiration: parseInt(response.expiration as string, 10),
-              webhookUrl,
-            };
-
-            // Salva in ENTRAMBI
-            staticData.channels[response.id as string] = channelEntry;
-            _mem.channels[response.id as string] = calId;
-
-            console.log(`[GCalPush] ✅ Channel creato per "${calNameMap[calId]}" → ${response.id}`);
-          } catch (error: unknown) {
-            const msg = (error as Error).message || "";
-            if (msg.includes("domainNotVerified") || msg.includes("403")) {
-              throw new NodeOperationError(
-                this.getNode(),
-                `❌ Domain not verified in Google Search Console.\nSetup guide: https://laoivan.com/gcal-push-setup`,
-                { description: "Google requires domain ownership verification." },
-              );
-            }
-            throw error;
-          }
+          throw err;
         }
+
+        const resourceId = watchResp.resourceId as string;
+
+        // Persist to staticData
+        channels[channelId] = { channelId, resourceId, calendarId, expiration, webhookUrl };
+        sd.channels         = channels;
+        sd.syncTokens       = { ...((sd.syncTokens as Record<string, string>) ?? {}), [calendarId]: syncToken };
+
+        // Persist to file cache
+        cache.channels[channelId]    = calendarId;
+        cache.syncTokens[calendarId] = syncToken;
+        writeCache(cache);
 
         return true;
       },
 
       async delete(this: IHookFunctions): Promise<boolean> {
-        const rawStatic = this.getWorkflowStaticData("global");
-        const staticData = ensureStaticData(rawStatic);
+        const workflowId = (this.getWorkflow().id as string) ?? 'unknown';
+        const calendarId = this.getNodeParameter('calendarId') as string;
+        const channelId  = makeChannelId(workflowId, calendarId);
+        const sd         = this.getWorkflowStaticData('global') as IDataObject;
+        const channels   = ((sd.channels ?? {}) as Record<string, IChannelEntry>);
+        const cache      = readCache();
 
-        for (const [channelId, entry] of Object.entries(staticData.channels)) {
+        const entry = channels[channelId];
+        if (entry?.resourceId) {
           try {
-            await googleApiRequest.call(this, "POST", "/calendar/v3/channels/stop", {
-              id: channelId,
-              resourceId: entry.resourceId,
+            await googleApiRequest.call(this, 'POST', '/calendar/v3/channels/stop', {
+              id: channelId, resourceId: entry.resourceId,
             });
-            console.log(`[GCalPush] ✅ Channel fermato: ${channelId}`);
-          } catch (e: unknown) {
-            console.warn(`[GCalPush] Cannot stop ${channelId}: ${(e as Error).message}`);
-          }
+          } catch { /* ignore */ }
         }
 
-        staticData.channels = {};
-        staticData.syncTokens = {};
-
-        // Reset _mem
-        for (const k of Object.keys(_mem.channels)) delete _mem.channels[k];
-        for (const k of Object.keys(_mem.syncTokens)) delete _mem.syncTokens[k];
-        for (const k of Object.keys(_mem.processedEvents)) delete _mem.processedEvents[k];
-
+        delete channels[channelId];
+        sd.channels = channels;
+        delete (sd.syncTokens as Record<string, string>)[calendarId];
+        delete cache.channels[channelId];
+        delete cache.syncTokens[calendarId];
+        writeCache(cache);
         return true;
       },
     },
   };
 
+  // ─── WEBHOOK HANDLER ───────────────────────────────────────────────────
   async webhook(this: IWebhookFunctions): Promise<IWebhookResponseData> {
-    const headers = this.getHeaderData() as IDataObject;
-    const rawStatic = this.getWorkflowStaticData("global");
-    const staticData = ensureStaticData(rawStatic);
+    const headers    = this.getHeaderData() as Record<string, string>;
+    const resourceState = headers['x-goog-resource-state'];
 
-    const advancedOptions = this.getNodeParameter("advancedOptions", {}) as IDataObject;
-    const selectedEvents = this.getNodeParameter("events") as string[];
-    const maxResults = (advancedOptions.maxResults as number) ?? 10;
-    const keywordFilter = ((advancedOptions.keywordFilter as string) ?? "").toLowerCase().trim();
-    const rawResponse = (advancedOptions.rawResponse as boolean) ?? false;
+    // Ignore sync pings
+    if (resourceState === 'sync') return { noWebhookResponse: true };
 
-    // ── 1. Sync ping iniziale ────────────────────────────────
-    const resourceState = headers["x-goog-resource-state"] as string;
-    if (resourceState === "sync") {
-      console.log("[GCalPush] Sync ping — ignoring");
-      return { webhookResponse: { status: 200 } };
+    const incomingChannelId = headers['x-goog-channel-id'] as string;
+    if (!incomingChannelId) return { noWebhookResponse: true };
+
+    // ── Resolve calendarId ──
+    const cache = readCache();
+    cleanupCache(cache);
+
+    const sd       = this.getWorkflowStaticData('global') as IDataObject;
+    const channels = ((sd.channels ?? {}) as Record<string, IChannelEntry>);
+    const sdTokens = ((sd.syncTokens ?? {}) as Record<string, string>);
+
+    let calendarId = cache.channels[incomingChannelId];
+
+    // Fallback: look in staticData
+    if (!calendarId && channels[incomingChannelId]) {
+      calendarId = channels[incomingChannelId].calendarId;
+      cache.channels[incomingChannelId] = calendarId;
     }
 
-    // ── 2. Identifica channel ────────────────────────────────
-    const incomingChannelId = headers["x-goog-channel-id"] as string;
-    if (!incomingChannelId) {
-      console.warn("[GCalPush] No X-Goog-Channel-ID — ignoring");
-      return { webhookResponse: { status: 200 } };
+    // Last resort: reverse-engineer from channelId pattern
+    if (!calendarId) {
+      const workflowId = (this.getWorkflow().id as string) ?? 'unknown';
+      const calParam   = this.getNodeParameter('calendarId') as string;
+      const expected   = makeChannelId(workflowId, calParam);
+      if (incomingChannelId === expected) {
+        calendarId = calParam;
+        cache.channels[incomingChannelId] = calendarId;
+      }
     }
-
-    // ── 3. Trova calendarId — prima _mem, poi staticData, poi ricostruzione ──
-    let calendarId: string | undefined = _mem.channels[incomingChannelId];
-    let calendarName: string = calendarId ?? incomingChannelId;
-    let channelEntry: IChannelEntry | undefined = staticData.channels[incomingChannelId];
 
     if (!calendarId) {
-      // Cerca in staticData
-      if (channelEntry) {
-        calendarId = channelEntry.calendarId;
-        calendarName = channelEntry.calendarName;
-        _mem.channels[incomingChannelId] = calendarId; // popola _mem
-      } else {
-        // Ricostruzione da channelId deterministico
-        const workflowId = this.getWorkflow().id as string;
-        const calendarIds = this.getNodeParameter("calendarIds") as string[];
-        calendarId = getCalendarIdFromChannelId(incomingChannelId, workflowId, calendarIds);
-
-        if (!calendarId) {
-          console.warn(`[GCalPush] Unknown channel ${incomingChannelId} — ignoring`);
-          return { webhookResponse: { status: 200 } };
-        }
-
-        // Fetch nome calendario
-        try {
-          const listResp = await googleApiRequest.call(this, "GET", "/calendar/v3/users/me/calendarList");
-          const found = ((listResp.items ?? []) as IGoogleCalendarListItem[]).find(
-            (c) => c.id === calendarId,
-          );
-          if (found) calendarName = found.summary ?? calendarId;
-        } catch { calendarName = calendarId; }
-
-        // Crea e salva entry in ENTRAMBI
-        channelEntry = {
-          calendarId,
-          calendarName,
-          resourceId: (headers["x-goog-resource-id"] as string) ?? "",
-          expiration: Date.now() + 30 * 24 * 60 * 60 * 1000,
-          webhookUrl: this.getNodeWebhookUrl("default") as string,
-        };
-        staticData.channels[incomingChannelId] = channelEntry;
-        _mem.channels[incomingChannelId] = calendarId;
-        console.log(`[GCalPush] ✅ Reconstructed for: ${calendarName}`);
-      }
-    } else {
-      calendarName = channelEntry?.calendarName ?? calendarId;
+      this.logger.warn(`[GCalPush] Unknown channelId: ${incomingChannelId}`);
+      writeCache(cache);
+      return { noWebhookResponse: true };
     }
 
-    // Garantisce che channelEntry esista
-    if (!channelEntry) {
-      channelEntry = {
-        calendarId,
-        calendarName,
-        resourceId: (headers["x-goog-resource-id"] as string) ?? "",
-        expiration: Date.now() + 30 * 24 * 60 * 60 * 1000,
-        webhookUrl: this.getNodeWebhookUrl("default") as string,
-      };
-    }
+    // ── Retrieve syncToken ──
+    const syncToken = cache.syncTokens[calendarId] ?? sdTokens[calendarId];
 
-    console.log(`[GCalPush] Ping from "${calendarName}" (${calendarId})`);
+    const maxResults    = (this.getNodeParameter('maxResults')    as number | undefined) ?? 10;
+    const triggerOn     = this.getNodeParameter('triggerOn')      as string[];
+    const keywordFilter = (this.getNodeParameter('keywordFilter') as string | undefined) ?? '';
+    const rawResponse   = (this.getNodeParameter('rawResponse')   as boolean | undefined) ?? false;
 
-    // ── 4. Auto-renew se scade entro 48h ────────────────────
-    const hoursLeft = (channelEntry.expiration - Date.now()) / (1000 * 60 * 60);
-    if (hoursLeft < 48) {
-      console.log(`[GCalPush] Channel scade in ${hoursLeft.toFixed(1)}h — rinnovo`);
-      const webhookUrl = this.getNodeWebhookUrl("default") as string;
-      await renewSingleChannel.call(this, incomingChannelId, channelEntry, webhookUrl, staticData);
-    }
-
-    // ── 5. Fetch eventi ──────────────────────────────────────
-    let allEvents: IGoogleCalendarEvent[] = [];
-    let lastResponse: IEventsListResponse = {};
-
+    // ── Fetch changed events ──
+    let allEvents: IGoogleCalendarEvent[];
+    let newSyncToken: string | undefined;
     try {
-      const result = await fetchChangedEvents.call(this, calendarId, staticData, maxResults);
-      allEvents = result.events;
-      lastResponse = result.lastResponse;
-    } catch (error: unknown) {
-      if ((error as NodeApiError).httpCode === "410") {
-        console.warn(`[GCalPush] 410 Gone — full resync for ${calendarName}`);
-        const newToken = await setupInitialSync.call(this, calendarId);
-        staticData.syncTokens[calendarId] = newToken;
-        _mem.syncTokens[calendarId] = newToken;
-        return { webhookResponse: { status: 200 } };
-      }
-      throw error;
+      ({ events: allEvents, newSyncToken } = await fetchChangedEvents(this, calendarId, syncToken, maxResults));
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.logger.error(`[GCalPush] fetchChangedEvents error: ${errMsg}`);
+      writeCache(cache);
+      return { noWebhookResponse: true };
     }
 
-    if (!allEvents.length) return { webhookResponse: { status: 200 } };
-
-    // ── 6. Deduplication via _mem.processedEvents ────────────
-    memCleanup();
-    const nowMs = Date.now();
-    allEvents = allEvents.filter((event) => {
-      const key = `${event.id}_${event.updated}`;
-      if (_mem.processedEvents[key]) {
-        console.log(`[GCalPush] Dedup: skipping already-processed event ${event.id}`);
-        return false;
-      }
-      _mem.processedEvents[key] = nowMs;
-      return true;
-    });
-
-    if (!allEvents.length) return { webhookResponse: { status: 200 } };
-
-    // ── 7. Costruisci output ─────────────────────────────────
-    const outputItems = [];
-
-    for (const event of allEvents) {
-      const triggerType = determineEventStatus(event);
-      if (!selectedEvents.includes(triggerType)) continue;
-      if (keywordFilter && !(event.summary ?? "").toLowerCase().includes(keywordFilter)) continue;
-
-      const item: IDataObject = {
-        triggerType,
-        event: {
-          id: event.id,
-          title: event.summary ?? "(no title)",
-          description: event.description ?? "",
-          location: event.location ?? "",
-          status: event.status,
-          start: event.start ?? {},
-          end: event.end ?? {},
-          created: event.created ?? "",
-          updated: event.updated ?? "",
-          attendees: event.attendees ?? [],
-          organizer: event.organizer ?? {},
-          recurrence: event.recurrence ?? [],
-          recurringEventId: event.recurringEventId ?? null,
-          originalStartTime: event.originalStartTime ?? null,
-          htmlLink: event.htmlLink ?? "",
-          conferenceData: event.conferenceData ?? null,
-        },
-        calendarId,
-        calendarName,
-        _sync: {
-          channelId: incomingChannelId,
-          channelExpiresAt: new Date(channelEntry.expiration).toISOString(),
-          processedAt: new Date().toISOString(),
-        },
-      };
-
-      if (rawResponse) (item as IDataObject)._rawApiResponse = lastResponse as IDataObject;
-      outputItems.push({ json: item });
+    // ── Persist new syncToken ──
+    if (newSyncToken) {
+      cache.syncTokens[calendarId] = newSyncToken;
+      sdTokens[calendarId]          = newSyncToken;
+      sd.syncTokens                 = sdTokens;
     }
 
-    if (!outputItems.length) return { webhookResponse: { status: 200 } };
+    // ── Deduplication ──
+    const now = Date.now();
+    const deduped: IGoogleCalendarEvent[] = [];
+    for (const ev of allEvents) {
+      const key = `${ev.id}_${ev.updated ?? ''}`;
+      if (cache.processedEvents[key]) continue;
+      cache.processedEvents[key] = now;
+      deduped.push(ev);
+    }
 
-    return { workflowData: [outputItems], webhookResponse: { status: 200 } };
+    // ── Persist cache ──
+    writeCache(cache);
+
+    if (deduped.length === 0) return { noWebhookResponse: true };
+
+    // ── Build output items ──
+    const channelExpiration = channels[incomingChannelId]?.expiration ?? 0;
+    const items = deduped
+      .map(ev => {
+        const triggerType = determineEventStatus(ev);
+        if (!triggerOn.includes(triggerType)) return null;
+        if (keywordFilter && !String(ev.summary ?? '').toLowerCase().includes(keywordFilter.toLowerCase())) return null;
+
+        const output: IDataObject = {
+          triggerType,
+          id:       ev.id,
+          summary:  ev.summary ?? '(no title)',
+          status:   ev.status,
+          start:    ev.start,
+          end:      ev.end,
+          updated:  ev.updated,
+          calendarId,
+          _sync: {
+            channelId:        incomingChannelId,
+            channelExpiresAt: new Date(channelExpiration).toISOString(),
+            processedAt:      new Date(now).toISOString(),
+          },
+        };
+        if (rawResponse) output._raw = ev as unknown as IDataObject;
+        return { json: output };
+      })
+      .filter((x): x is { json: IDataObject } => x !== null);
+
+    if (items.length === 0) return { noWebhookResponse: true };
+
+    return { workflowData: [items] };
   }
-}
-
-// ─────────────────────────────────────────────────────────────
-// FUNZIONI INTERNE
-// ─────────────────────────────────────────────────────────────
-
-type TFunctionThis = IHookFunctions | IWebhookFunctions | ILoadOptionsFunctions;
-
-async function googleApiRequest(
-  this: TFunctionThis,
-  method: IHttpRequestMethods,
-  endpoint: string,
-  body?: IDataObject,
-  qs?: IDataObject,
-): Promise<IDataObject> {
-  const options = {
-    headers: { "Content-Type": "application/json" },
-    method,
-    body,
-    qs,
-    uri: `https://www.googleapis.com${endpoint}`,
-    json: true,
-  };
-  return this.helpers.requestWithAuthentication.call(
-    this,
-    "googleCalendarOAuth2Api",
-    options,
-  ) as Promise<IDataObject>;
-}
-
-async function setupInitialSync(
-  this: IHookFunctions | IWebhookFunctions,
-  calendarId: string,
-): Promise<string> {
-  let pageToken: string | undefined;
-  let syncToken = "";
-
-  do {
-    const qs: IDataObject = { maxResults: 250 };
-    if (pageToken) qs.pageToken = pageToken;
-
-    const response = (await googleApiRequest.call(
-      this,
-      "GET",
-      `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,
-      undefined,
-      qs,
-    )) as IEventsListResponse;
-
-    pageToken = response.nextPageToken;
-    if (response.nextSyncToken) syncToken = response.nextSyncToken;
-  } while (pageToken);
-
-  console.log(`[GCalPush] Initial sync OK: ${calendarId}`);
-  return syncToken;
-}
-
-async function fetchChangedEvents(
-  this: IHookFunctions | IWebhookFunctions,
-  calendarId: string,
-  staticData: IStaticData,
-  maxResults: number,
-): Promise<{ events: IGoogleCalendarEvent[]; lastResponse: IEventsListResponse }> {
-  const allEvents: IGoogleCalendarEvent[] = [];
-  let pageToken: string | undefined;
-  let lastResponse: IEventsListResponse = {};
-
-  // Usa _mem come sorgente primaria, staticData come fallback
-  const syncToken = _mem.syncTokens[calendarId] ?? staticData.syncTokens[calendarId];
-
-  do {
-    const qs: IDataObject = { maxResults };
-    if (pageToken) {
-      qs.pageToken = pageToken;
-    } else if (syncToken) {
-      qs.syncToken = syncToken;
-    } else {
-      // Fallback: finestra ridotta a 60 secondi
-      qs.updatedMin = new Date(Date.now() - 60 * 1000).toISOString();
-      qs.showDeleted = "true";
-      qs.singleEvents = "true";
-    }
-
-    const response = (await googleApiRequest.call(
-      this,
-      "GET",
-      `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,
-      undefined,
-      qs,
-    )) as IEventsListResponse;
-
-    lastResponse = response;
-    if (response.items) allEvents.push(...response.items);
-    pageToken = response.nextPageToken;
-
-    if (response.nextSyncToken) {
-      // Salva in ENTRAMBI
-      _mem.syncTokens[calendarId] = response.nextSyncToken;
-      staticData.syncTokens[calendarId] = response.nextSyncToken;
-    }
-  } while (pageToken);
-
-  return { events: allEvents, lastResponse };
-}
-
-async function renewSingleChannel(
-  this: IHookFunctions | IWebhookFunctions,
-  oldChannelId: string,
-  entry: IChannelEntry,
-  webhookUrl: string,
-  staticData: IStaticData,
-): Promise<void> {
-  try {
-    await googleApiRequest.call(this, "POST", "/calendar/v3/channels/stop", {
-      id: oldChannelId,
-      resourceId: entry.resourceId,
-    });
-  } catch { /* ignora */ }
-
-  delete staticData.channels[oldChannelId];
-  delete _mem.channels[oldChannelId];
-
-  if (!webhookUrl) return;
-
-  // ID deterministico per il nuovo channel
-  const workflowId = (this.getWorkflow().id as string) ?? "";
-  const newId = makeChannelId(workflowId, entry.calendarId);
-  const expirationMs = Date.now() + 6 * 24 * 60 * 60 * 1000;
-
-  const response = (await googleApiRequest.call(
-    this,
-    "POST",
-    `/calendar/v3/calendars/${encodeURIComponent(entry.calendarId)}/events/watch`,
-    {
-      id: newId,
-      type: "web_hook",
-      address: webhookUrl,
-      expiration: String(expirationMs),
-      token: `ivanlao-gcalpush-${newId.slice(0, 8)}`,
-    },
-  )) as IDataObject;
-
-  const newEntry: IChannelEntry = {
-    calendarId: entry.calendarId,
-    calendarName: entry.calendarName,
-    resourceId: response.resourceId as string,
-    expiration: parseInt(response.expiration as string, 10),
-    webhookUrl,
-  };
-
-  staticData.channels[response.id as string] = newEntry;
-  _mem.channels[response.id as string] = entry.calendarId;
-
-  console.log(`[GCalPush] ✅ Channel rinnovato: ${entry.calendarName} → ${response.id}`);
 }
